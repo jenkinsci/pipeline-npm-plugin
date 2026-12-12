@@ -1,15 +1,31 @@
 package com.github.timothydowney.plugins.pipeline.npm;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import hudson.model.Item;
 import hudson.model.Result;
+import hudson.security.ACL;
+import hudson.security.ACLContext;
+import hudson.util.ListBoxModel;
+import java.net.URI;
+import java.util.List;
+import jenkins.model.Jenkins;
+import org.htmlunit.HttpMethod;
+import org.htmlunit.Page;
+import org.htmlunit.WebRequest;
 import org.jenkinsci.lib.configprovider.ConfigProvider;
 import org.jenkinsci.lib.configprovider.model.Config;
 import org.jenkinsci.plugins.configfiles.GlobalConfigFiles;
 import org.jenkinsci.plugins.configfiles.custom.CustomConfig;
+import org.jenkinsci.plugins.configfiles.json.JsonConfig;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 /**
@@ -132,6 +148,110 @@ class WithNPMStepTest {
         WorkflowRun b = rule.assertBuildStatusSuccess(p.scheduleBuild2(0));
         rule.assertLogContains("NPM_CONFIG_USERCONFIG=", b);
         rule.assertLogContains(".npmrc", b);
+    }
+
+    @Test
+    void testDoFillNpmrcConfigItemsIncludesSupportedProvidersAndDeduplicates(JenkinsRule rule) throws Exception {
+        Config customConfig = createConfig(rule, "custom npmrc content");
+
+        ConfigProvider jsonProvider =
+                rule.jenkins.getExtensionList(ConfigProvider.class).get(JsonConfig.JsonConfigProvider.class);
+        Config extraConfig = new JsonConfig(
+                jsonProvider.getProviderId() + "test-extra",
+                "Extra Provider Config",
+                "",
+                "registry=https://example.test/");
+        GlobalConfigFiles.get().save(extraConfig);
+
+        // Verify addConfigsForProviders includes multiple providers (e.g. NPMConfigProvider + CustomConfigProvider)
+        // and deduplicates repeated config IDs
+        ListBoxModel model = new ListBoxModel();
+        WithNPMStep.DescriptorImpl.addConfigsForProviders(
+                model,
+                rule.jenkins,
+                List.of(
+                        JsonConfig.JsonConfigProvider.class,
+                        CustomConfig.CustomConfigProvider.class,
+                        JsonConfig.JsonConfigProvider.class));
+        List<String> values = model.stream().map(o -> o.value).toList();
+        assertTrue(values.contains(extraConfig.id), "Expected additional provider config in dropdown: " + values);
+        assertTrue(values.contains(customConfig.id), "Expected Custom provider config in dropdown: " + values);
+        assertEquals(1, values.stream().filter(extraConfig.id::equals).count(), "Expected deduplicated config IDs");
+
+        // Verify descriptor endpoint populates supported configs cleanly and excludes unrelated config types
+        WorkflowJob p = rule.createProject(WorkflowJob.class, "p-snippet");
+        try (JenkinsRule.WebClient wc = rule.createWebClient()) {
+            WebRequest req = new WebRequest(
+                    URI.create(rule.getURL() + "job/p-snippet/descriptorByName/" + WithNPMStep.class.getName()
+                                    + "/fillNpmrcConfigItems")
+                            .toURL(),
+                    HttpMethod.POST);
+            wc.addCrumb(req);
+            Page page = wc.getPage(req);
+            assertEquals(200, page.getWebResponse().getStatusCode());
+            String json = page.getWebResponse().getContentAsString();
+            assertTrue(json.contains(customConfig.id), "Expected custom config id in response: " + json);
+            assertTrue(json.contains(customConfig.name), "Expected custom config name in response: " + json);
+            assertFalse(json.contains(extraConfig.id), "Did not expect unrelated JsonConfig in response: " + json);
+        }
+
+        // Verify WithNPMStepExecution also consumes non-CustomConfig providers at runtime
+        p.setDefinition(new CpsFlowDefinition(
+                "node {\n"
+                        + "  withNPM(npmrcConfig: '" + extraConfig.id + "') {\n"
+                        + "    echo(readFile('.npmrc'))\n"
+                        + "  }\n"
+                        + "}",
+                true));
+        WorkflowRun b = rule.assertBuildStatusSuccess(p.scheduleBuild2(0));
+        rule.assertLogContains("registry=https://example.test/", b);
+    }
+
+    @Test
+    void testDoFillNpmrcConfigItemsEnforcesPermissions(JenkinsRule rule) throws Exception {
+        Config config = createConfig(rule, "secret registry config");
+        WorkflowJob job = rule.createProject(WorkflowJob.class, "p-perms");
+
+        rule.jenkins.setSecurityRealm(rule.createDummySecurityRealm());
+        rule.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.ADMINISTER)
+                .everywhere()
+                .to("admin")
+                .grant(Jenkins.READ, Item.READ, Item.EXTENDED_READ)
+                .onItems(job)
+                .to("config-reader")
+                .grant(Jenkins.READ, Item.READ)
+                .onItems(job)
+                .to("basic-reader"));
+
+        WithNPMStep.DescriptorImpl descriptor = rule.jenkins.getDescriptorByType(WithNPMStep.DescriptorImpl.class);
+
+        try (ACLContext ignored =
+                ACL.as2(hudson.model.User.getById("basic-reader", true).impersonate2())) {
+            ListBoxModel denied = descriptor.doFillNpmrcConfigItems(rule.jenkins, job, job);
+            assertTrue(denied.isEmpty(), "Expected empty ListBoxModel without Item.EXTENDED_READ");
+        }
+
+        try (ACLContext ignored =
+                ACL.as2(hudson.model.User.getById("config-reader", true).impersonate2())) {
+            ListBoxModel allowed = descriptor.doFillNpmrcConfigItems(rule.jenkins, job, job);
+            assertTrue(
+                    allowed.stream().anyMatch(o -> config.id.equals(o.value)),
+                    "Expected config for user with Item.EXTENDED_READ");
+        }
+
+        try (ACLContext ignored =
+                ACL.as2(hudson.model.User.getById("basic-reader", true).impersonate2())) {
+            ListBoxModel deniedRoot = descriptor.doFillNpmrcConfigItems(rule.jenkins, null, rule.jenkins);
+            assertTrue(deniedRoot.isEmpty(), "Expected empty ListBoxModel at root without CREATE/ADMINISTER");
+        }
+
+        try (ACLContext ignored =
+                ACL.as2(hudson.model.User.getById("admin", true).impersonate2())) {
+            ListBoxModel allowedRoot = descriptor.doFillNpmrcConfigItems(rule.jenkins, null, rule.jenkins);
+            assertFalse(allowedRoot.isEmpty());
+            assertTrue(allowedRoot.stream().anyMatch(o -> config.id.equals(o.value)));
+        }
     }
 
     private Config createConfig(JenkinsRule rule, String content) {
