@@ -30,6 +30,7 @@ import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.AncestorInPath;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
+import org.kohsuke.stapler.verb.POST;
 
 public class WithNPMStep extends Step {
 
@@ -103,6 +104,7 @@ public class WithNPMStep extends Step {
             return ImmutableSet.of(TaskListener.class, FilePath.class, Launcher.class, EnvVars.class, Run.class);
         }
 
+        @POST
         @Restricted(NoExternalUse.class) // Only for UI calls
         public ListBoxModel doFillNpmrcConfigItems(
                 @AncestorInPath ItemGroup<?> context,
